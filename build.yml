@@ -1,0 +1,1216 @@
+# Голос 13: GitHub сам збирає з цього файлу Android-програму (APK).
+# Цей файл має лежати за шляхом: .github/workflows/build.yml
+name: Build Golos APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Create project
+        run: |
+          set -e
+          mkdir -p proj && cd proj
+          mkdir -p "$(dirname 'app/build.gradle')"
+          cat > 'app/build.gradle' <<'GOLOS_EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'ua.golos.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'ua.golos.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 13
+                  versionName '13'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+          }
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'GOLOS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="Голос 13"
+                  android:icon="@drawable/ic_launcher"
+                  android:theme="@style/AppTheme"
+                  android:allowBackup="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".ListenService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/ua/golos/app/Commands.java')"
+          cat > 'app/src/main/java/ua/golos/app/Commands.java' <<'GOLOS_EOF'
+          package ua.golos.app;
+
+          import java.net.URLEncoder;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /** Розбір голосових команд. Без Android-залежностей, щоб легко перевіряти. */
+          public final class Commands {
+
+              public static final class MyVideo {
+                  public final String name, id, list;
+                  public MyVideo(String name, String id, String list) { this.name = name; this.id = id; this.list = list; }
+              }
+
+              public static final class Query {
+                  public final List<String> words;
+                  public final Integer season;
+                  Query(List<String> words, Integer season) { this.words = words; this.season = season; }
+              }
+
+              public static final class Action {
+                  public String kind;    // app, camera, settings, dial, web, nav, video, list, find, error
+                  public String label;
+                  public String value;
+                  public String extra;   // запасне посилання
+                  public String phrase;
+                  public Query query;
+                  public boolean exact;
+                  static Action of(String kind, String label, String value) {
+                      Action a = new Action(); a.kind = kind; a.label = label; a.value = value; return a;
+                  }
+              }
+
+              // назва, пакет, запасне посилання, слова
+              private static final String[][] APPS = {
+                  {"YouTube", "com.google.android.youtube", "https://www.youtube.com/", "youtube|ютуб|ютюб"},
+                  {"WhatsApp", "com.whatsapp", "https://web.whatsapp.com/", "whatsapp|ватсап|вотсап|вацап"},
+                  {"Telegram", "org.telegram.messenger", "https://t.me/", "telegram|телеграм"},
+                  {"Viber", "com.viber.voip", null, "viber|вайбер"},
+                  {"Instagram", "com.instagram.android", "https://www.instagram.com/", "instagram|інстаграм"},
+                  {"Facebook", "com.facebook.katana", "https://www.facebook.com/", "facebook|фейсбук"},
+                  {"Gmail", "com.google.android.gm", "https://mail.google.com/", "gmail|джімейл|джимейл|пошту|пошта"},
+                  {"Карти", "com.google.android.apps.maps", "https://maps.google.com/", "google maps|карти|карту|мапи|мапу|maps"},
+                  {"Chrome", "com.android.chrome", "https://www.google.com/", "chrome|хром"},
+                  {"Spotify", "com.spotify.music", "https://open.spotify.com/", "spotify|спотіфай|спотифай"},
+                  {"TikTok", "com.zhiliaoapp.musically", "https://www.tiktok.com/", "tiktok|тікток|тiкток|тик ток|тік ток"},
+              };
+
+              private static final Object[][] VIDEOS = {
+                  {"Універ. 15 років потому", Pattern.compile("ун[іи]вер.*(?:\\b15\\b|п.?ятнадц)"), "pCYCigYvoqc", null},
+                  {"Універ. 13 років потому", Pattern.compile("ун[іи]вер.*(?:\\b13\\b|тринадц)"), "cJeHNR7G4eE", null},
+                  {"Універ. 10 років потому (плейлист)", Pattern.compile("ун[іи]вер.*(?:\\b10\\b|десят)"), null, "PLD9gD6ADR5fcgIeAvsAZTsvfTWkwHIg5z"},
+              };
+
+              private static final Pattern ROUTE = Pattern.compile("^(?:прокладь маршрут до|маршрут до|навігація до|navigate to|directions to)\\s+(.+)");
+              private static final Pattern PLAY = Pattern.compile("^(?:(?:відкрий|відкрити|запусти|open|launch|start)\\s+(?:youtube|ютуб|ютюб)\\s+)?(включи|увімкни|ввімкни|вімкни|включити|увімкнути|ввімкнути|вімкнути|запусти|play)\\s+(.+)");
+              private static final Pattern OPEN = Pattern.compile("^(?:відкрий|відкрити|запусти|open|launch|start)\\s+(.+)");
+              private static final Pattern CALL = Pattern.compile("^(?:подзвони|набери|call|dial)\\s+(.+)");
+              private static final Pattern SEARCH = Pattern.compile("^(?:знайди|пошукай|search for|search|google)\\s+(.+)");
+              private static final Pattern EXACT_VERB = Pattern.compile("^(?:у|в)?вімкн");
+
+              public static Action parse(String raw, List<MyVideo> mine) {
+                  if (raw == null) return null;
+                  String t = raw.toLowerCase(Locale.ROOT).replaceAll("[.,!?;:\"“”«»]", "").replaceAll("\\s+", " ").trim();
+                  Matcher m;
+                  if ((m = ROUTE.matcher(t)).find()) {
+                      return Action.of("nav", "Маршрут: " + m.group(1), m.group(1));
+                  }
+                  if ((m = PLAY.matcher(t)).find()) {
+                      String verb = m.group(1), rest = m.group(2);
+                      if (verb.equals("запусти")) {
+                          Action app = findApp(rest);
+                          if (app != null) return app;
+                      }
+                      boolean exact = EXACT_VERB.matcher(verb).find();
+                      if (!exact || rest.contains("років") || rest.contains("лет")) {
+                          for (Object[] v : VIDEOS) {
+                              if (((Pattern) v[1]).matcher(rest).find()) {
+                                  return v[2] != null ? Action.of("video", "YouTube: " + v[0], (String) v[2])
+                                                      : Action.of("list", "YouTube: " + v[0], (String) v[3]);
+                              }
+                          }
+                      }
+                      MyVideo mv = null;
+                      if (exact) {
+                          String w = norm(rest);
+                          for (MyVideo x : mine) if (norm(x.name).equals(w)) { mv = x; break; }
+                      } else {
+                          mv = findMine(rest, mine);
+                      }
+                      if (mv != null) {
+                          return mv.id != null ? Action.of("video", mv.name, mv.id) : Action.of("list", mv.name, mv.list);
+                      }
+                      Action a = Action.of("find", "Пошук відео: " + rest, null);
+                      a.phrase = rest;
+                      a.query = parseQuery(rest);
+                      a.exact = exact;
+                      if (a.query.words.isEmpty()) return Action.of("error", "Скажи назву відео", null);
+                      return a;
+                  }
+                  if ((m = OPEN.matcher(t)).find()) {
+                      Action app = findApp(m.group(1));
+                      return app != null ? app : Action.of("error", "Не знаю такої програми: " + m.group(1), null);
+                  }
+                  if ((m = CALL.matcher(t)).find()) {
+                      String num = m.group(1).replaceAll("[^\\d+]", "");
+                      if (num.replaceAll("\\D", "").length() >= 3) return Action.of("dial", "Набрати " + num, num);
+                      return Action.of("error", "Не розпізнав номер телефону", null);
+                  }
+                  if ((m = SEARCH.matcher(t)).find()) {
+                      return Action.of("web", "Шукати: " + m.group(1), "https://www.google.com/search?q=" + enc(m.group(1)));
+                  }
+                  return null;
+              }
+
+              static Action findApp(String s) {
+                  if (s.contains("камер") || s.contains("camera")) return Action.of("camera", "Камера", null);
+                  if (s.contains("налаштування") || s.contains("settings")) return Action.of("settings", "Налаштування", null);
+                  for (String[] a : APPS) {
+                      for (String n : a[3].split("\\|")) {
+                          if (s.contains(n)) {
+                              Action x = Action.of("app", "Відкрити " + a[0], a[1]);
+                              x.extra = a[2];
+                              return x;
+                          }
+                      }
+                  }
+                  return null;
+              }
+
+              public static String enc(String s) {
+                  try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
+              }
+
+              public static String norm(String s) {
+                  return s.toLowerCase(Locale.ROOT)
+                          .replaceAll("[ыії]", "и").replaceAll("[ёєэ]", "е")
+                          .replaceAll("[ьъ'’ʼ]", "")
+                          .replaceAll("[^a-zа-яґ0-9]+", " ").trim();
+              }
+
+              private static final Object[][] ORDINALS = {
+                  {"^(перш|перв)", 1}, {"^(друг|втор)", 2}, {"^трет", 3}, {"^(четверт|четвёрт)", 4},
+                  {"^(п.?ят(ий|ый|ому)$)", 5}, {"^(шост|шест(ой|ый)$)", 6}, {"^(сьом|седьм)", 7}, {"^(восьм)", 8},
+                  {"^(дев.?ят(ий|ый)$)", 9}, {"^(десят(ий|ый)$)", 10}, {"^(одинадцят|одиннадцат)", 11},
+                  {"^(дванадцят|двенадцат)", 12}, {"^(тринадцят|тринадцат)", 13},
+                  {"^(чотирнадцят|четырнадцат)", 14}, {"^(п.?ятнадцят|пятнадцат)", 15},
+              };
+              private static final Pattern NUM = Pattern.compile("^(\\d{1,2})(?:-?[а-яіїє]{1,3})?$");
+              private static final Pattern SKIP = Pattern.compile("^(все|всі|всi|серии|серії|серія|серия|подряд|підряд|серіал|сериал|мені|мне|будь|ласка|на|ютубі|ютуб|youtube)$");
+
+              static Integer toNum(String w) {
+                  if (w == null || w.isEmpty()) return null;
+                  Matcher d = NUM.matcher(w);
+                  if (d.find()) return Integer.parseInt(d.group(1));
+                  for (Object[] o : ORDINALS) if (Pattern.compile((String) o[0]).matcher(w).find()) return (Integer) o[1];
+                  return null;
+              }
+
+              public static Query parseQuery(String phrase) {
+                  List<String> words = new ArrayList<>(Arrays.asList(phrase.toLowerCase(Locale.ROOT).trim().split("\\s+")));
+                  Integer season = null;
+                  int i = -1;
+                  for (int k = 0; k < words.size(); k++) if (words.get(k).startsWith("сезон")) { i = k; break; }
+                  if (i >= 0) {
+                      int j = i - 1;
+                      season = j >= 0 ? toNum(words.get(j)) : null;
+                      if (season == null) { j = i + 1; season = j < words.size() ? toNum(words.get(j)) : null; }
+                      words.remove(i);
+                      if (season != null) words.remove(j < i ? j : i);
+                  }
+                  List<String> out = new ArrayList<>();
+                  for (String w : words) if (!w.isEmpty() && !SKIP.matcher(w).find()) out.add(w);
+                  return new Query(out, season);
+              }
+
+              static boolean similar(String a, String b) {
+                  if (a.equals(b)) return true;
+                  if (a.length() < 4 || Math.abs(a.length() - b.length()) > 1) return false;
+                  int i = 0;
+                  while (i < a.length() && i < b.length() && a.charAt(i) == b.charAt(i)) i++;
+                  int skipA = a.length() >= b.length() ? 1 : 0, skipB = b.length() >= a.length() ? 1 : 0;
+                  return tail(a, i + skipA).equals(tail(b, i + skipB));
+              }
+              private static String tail(String s, int from) { return from >= s.length() ? "" : s.substring(from); }
+
+              static boolean covers(List<String> a, List<String> b) {
+                  for (String x : a) {
+                      boolean ok = false;
+                      for (String y : b) if (similar(norm(x), norm(y))) { ok = true; break; }
+                      if (!ok) return false;
+                  }
+                  return true;
+              }
+
+              public static MyVideo findMine(String phrase, List<MyVideo> mine) {
+                  Query said = parseQuery(phrase);
+                  if (said.words.isEmpty()) return null;
+                  for (MyVideo v : mine) {
+                      Query q = parseQuery(v.name);
+                      boolean sameSeason = q.season == null ? said.season == null : q.season.equals(said.season);
+                      if (sameSeason && covers(q.words, said.words) && covers(said.words, q.words)) return v;
+                  }
+                  return null;
+              }
+
+              public static boolean titleFits(String title, Query q) {
+                  String t = norm(title);
+                  String[] tw = t.split(" ");
+                  for (String w : q.words) {
+                      for (String n : norm(w).split(" ")) {
+                          if (n.isEmpty()) continue;
+                          boolean ok = false;
+                          for (String x : tw) if (similar(n, x)) { ok = true; break; }
+                          if (!ok) return false;
+                      }
+                  }
+                  if (q.season == null) return true;
+                  List<Integer> found = new ArrayList<>();
+                  Matcher m = Pattern.compile("(\\d+)(?: (?:й|и|ии|ий))? сезон").matcher(t);
+                  while (m.find()) found.add(Integer.parseInt(m.group(1)));
+                  if (found.isEmpty()) {
+                      m = Pattern.compile("сезон (\\d+)").matcher(t);
+                      while (m.find()) found.add(Integer.parseInt(m.group(1)));
+                  }
+                  return found.contains(q.season);
+              }
+
+              public static String searchText(Query q) {
+                  StringBuilder sb = new StringBuilder();
+                  for (String w : q.words) { if (sb.length() > 0) sb.append(' '); sb.append(w); }
+                  return sb + (q.season != null ? " " + q.season + " сезон" : "") + " всі серії підряд";
+              }
+
+              public static String cacheKey(Query q) {
+                  StringBuilder sb = new StringBuilder();
+                  for (String w : q.words) sb.append(norm(w)).append(' ');
+                  return sb.toString().trim() + "|" + q.season;
+              }
+
+              public static int isoSeconds(String iso) {
+                  Matcher m = Pattern.compile("P(?:(\\d+)D)?(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?)?").matcher(iso == null ? "" : iso);
+                  if (!m.find()) return 0;
+                  int[] mul = {86400, 3600, 60, 1};
+                  int s = 0;
+                  for (int k = 0; k < 4; k++) if (m.group(k + 1) != null) s += Integer.parseInt(m.group(k + 1)) * mul[k];
+                  return s;
+              }
+          }
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/ua/golos/app/ListenService.java')"
+          cat > 'app/src/main/java/ua/golos/app/ListenService.java' <<'GOLOS_EOF'
+          package ua.golos.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
+          import android.media.AudioManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.speech.RecognitionListener;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+
+          import java.util.ArrayList;
+
+          /** Фонова служба: постійно слухає мікрофон і реагує тільки на команди. Нічого не записує. */
+          public class ListenService extends Service {
+              static volatile boolean running = false;
+              static final String ACTION_STOP = "ua.golos.app.STOP";
+              static final String CH_LISTEN = "listen";
+              static final int NOTIF_ID = 1;
+
+              final Handler h = new Handler(Looper.getMainLooper());
+              SharedPreferences prefs;
+              SpeechRecognizer sr;
+              AudioManager am;
+              PowerManager.WakeLock wl;
+              Opener opener;
+              boolean muted = false;
+              int errorsInRow = 0;
+              long lastEvent = 0;
+
+              final Runnable startRunnable = this::startRec;
+              final Runnable unmuteRunnable = this::unmute;
+              final Runnable watchdog = new Runnable() {
+                  @Override public void run() {
+                      if (!running) return;
+                      if (System.currentTimeMillis() - lastEvent > 25000) { destroyRec(); restart(200); }
+                      h.postDelayed(this, 10000);
+                  }
+              };
+              final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (p, k) -> {
+                  if ("last".equals(k) && running) updateNotification(p.getString("last", ""));
+              };
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  prefs = getSharedPreferences(Opener.PREFS, MODE_PRIVATE);
+                  try {
+                      Notification n = buildNotification("Чекаю команду… Скажи, напр., «Відкрий YouTube»");
+                      if (Build.VERSION.SDK_INT >= 30) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                      else startForeground(NOTIF_ID, n);
+                  } catch (Exception e) {
+                      // Android не дозволив запуск з фону: треба відкрити програму й натиснути «Почати»
+                      running = false;
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  if (!running) {
+                      running = true;
+                      am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                      opener = new Opener(this);
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "golos:listen");
+                      wl.acquire();
+                      prefs.registerOnSharedPreferenceChangeListener(prefsListener);
+                      prefs.edit().putLong("state", System.currentTimeMillis()).apply();
+                      lastEvent = System.currentTimeMillis();
+                      restart(100);
+                      h.postDelayed(watchdog, 10000);
+                  }
+                  return START_STICKY;
+              }
+
+              @Override public void onDestroy() {
+                  running = false;
+                  h.removeCallbacksAndMessages(null);
+                  destroyRec();
+                  unmute();
+                  if (wl != null && wl.isHeld()) wl.release();
+                  if (prefs != null) {
+                      prefs.unregisterOnSharedPreferenceChangeListener(prefsListener);
+                      prefs.edit().putLong("state", System.currentTimeMillis()).apply();
+                  }
+                  super.onDestroy();
+              }
+
+              // ---- Сповіщення (без нього Android не дає слухати у фоні) ----
+              Notification buildNotification(String text) {
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  Notification.Builder b;
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(new NotificationChannel(CH_LISTEN, "Слухаю команди", NotificationManager.IMPORTANCE_LOW));
+                      b = new Notification.Builder(this, CH_LISTEN);
+                  } else {
+                      b = new Notification.Builder(this);
+                  }
+                  PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, ListenService.class).setAction(ACTION_STOP),
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  b.setSmallIcon(R.drawable.ic_mic)
+                   .setContentTitle("Голос 13 слухає команди")
+                   .setContentText(text)
+                   .setContentIntent(open)
+                   .setOngoing(true)
+                   .addAction(android.R.drawable.ic_media_pause, "Зупинити", stop);
+                  return b.build();
+              }
+
+              void updateNotification(String text) {
+                  try {
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      nm.notify(NOTIF_ID, buildNotification(text));
+                  } catch (Exception ignored) { }
+              }
+
+              // ---- Розпізнавання ----
+              void restart(long delay) {
+                  h.removeCallbacks(startRunnable);
+                  h.postDelayed(startRunnable, delay);
+              }
+
+              void destroyRec() {
+                  if (sr != null) {
+                      try { sr.cancel(); } catch (Exception ignored) { }
+                      try { sr.destroy(); } catch (Exception ignored) { }
+                      sr = null;
+                  }
+              }
+
+              void startRec() {
+                  if (!running) return;
+                  try {
+                      if (sr == null) {
+                          sr = SpeechRecognizer.createSpeechRecognizer(this);
+                          sr.setRecognitionListener(listener);
+                      }
+                      Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                      String lang = prefs.getString("lang", "uk-UA");
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
+                      i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+                      i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+                      i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+                      muteBeep();
+                      sr.startListening(i);
+                  } catch (Exception e) {
+                      destroyRec();
+                      restart(2000);
+                  }
+              }
+
+              /** Прибираємо «біп» при кожному перезапуску (тільки коли нічого не грає). */
+              void muteBeep() {
+                  if (am == null || !prefs.getBoolean("mute", true) || muted) return;
+                  try {
+                      if (!am.isMusicActive()) {
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                          muted = true;
+                          h.removeCallbacks(unmuteRunnable);
+                          h.postDelayed(unmuteRunnable, 1500);
+                      }
+                  } catch (Exception ignored) { }
+              }
+
+              void unmute() {
+                  h.removeCallbacks(unmuteRunnable);
+                  if (muted && am != null) {
+                      try { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0); } catch (Exception ignored) { }
+                  }
+                  muted = false;
+              }
+
+              void handle(ArrayList<String> results) {
+                  if (results == null) return;
+                  java.util.List<Commands.MyVideo> mine = Opener.loadMine(prefs);
+                  for (String s : results) {
+                      Commands.Action a = Commands.parse(s, mine);
+                      if (a != null) { opener.run(a); return; }
+                  }
+                  // Не команда: нічого не зберігаємо
+              }
+
+              final RecognitionListener listener = new RecognitionListener() {
+                  @Override public void onReadyForSpeech(Bundle b) {
+                      lastEvent = System.currentTimeMillis();
+                      h.removeCallbacks(unmuteRunnable);
+                      h.postDelayed(unmuteRunnable, 400);
+                  }
+                  @Override public void onBeginningOfSpeech() { lastEvent = System.currentTimeMillis(); }
+                  @Override public void onRmsChanged(float v) { }
+                  @Override public void onBufferReceived(byte[] b) { }
+                  @Override public void onEndOfSpeech() { lastEvent = System.currentTimeMillis(); }
+                  @Override public void onPartialResults(Bundle b) { }
+                  @Override public void onEvent(int t, Bundle b) { }
+
+                  @Override public void onResults(Bundle b) {
+                      lastEvent = System.currentTimeMillis();
+                      errorsInRow = 0;
+                      handle(b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION));
+                      restart(150);
+                  }
+
+                  @Override public void onError(int error) {
+                      lastEvent = System.currentTimeMillis();
+                      unmute();
+                      switch (error) {
+                          case SpeechRecognizer.ERROR_NO_MATCH:
+                          case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                              errorsInRow = 0;
+                              restart(100);
+                              return;
+                          case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                              Opener.log(prefs, "⚠ Немає дозволу на мікрофон");
+                              stopSelf();
+                              return;
+                          case SpeechRecognizer.ERROR_NETWORK:
+                          case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                          case SpeechRecognizer.ERROR_SERVER:
+                              errorsInRow++;
+                              restart(3000);
+                              return;
+                          default:
+                              // зайнятий мікрофон, збій служби тощо: перестворюємо, з паузою, що зростає
+                              errorsInRow++;
+                              destroyRec();
+                              restart(Math.min(500L * errorsInRow, 8000L));
+                      }
+                  }
+              };
+          }
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/ua/golos/app/MainActivity.java')"
+          cat > 'app/src/main/java/ua/golos/app/MainActivity.java' <<'GOLOS_EOF'
+          package ua.golos.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import android.speech.SpeechRecognizer;
+          import android.text.Editable;
+          import android.text.InputType;
+          import android.text.TextWatcher;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.RadioButton;
+          import android.widget.RadioGroup;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public class MainActivity extends Activity {
+              SharedPreferences prefs;
+              LinearLayout root, myList;
+              TextView status, logView, permState;
+              Button toggle;
+              EditText myName, myLink, key;
+
+              final SharedPreferences.OnSharedPreferenceChangeListener pl = (p, k) -> refresh();
+
+              int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
+
+              TextView text(String s, int sp, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setPadding(0, dp(6), 0, dp(6));
+                  root.addView(t);
+                  return t;
+              }
+              TextView header(String s) {
+                  TextView t = text(s, 19, true);
+                  t.setPadding(0, dp(22), 0, dp(4));
+                  return t;
+              }
+              TextView hint(String s) {
+                  TextView t = text(s, 14, false);
+                  t.setAlpha(0.75f);
+                  return t;
+              }
+              Button button(String s, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setAllCaps(false);
+                  b.setTextSize(17);
+                  b.setOnClickListener(l);
+                  root.addView(b);
+                  return b;
+              }
+              EditText edit(String hintText) {
+                  EditText e = new EditText(this);
+                  e.setHint(hintText);
+                  e.setTextSize(17);
+                  e.setSingleLine(true);
+                  root.addView(e);
+                  return e;
+              }
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences(Opener.PREFS, MODE_PRIVATE);
+                  ScrollView sv = new ScrollView(this);
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(dp(20), dp(24), dp(20), dp(40));
+                  sv.addView(root);
+                  setContentView(sv);
+
+                  text("Голос 13", 28, true);
+                  status = text("", 17, false);
+                  toggle = button("", v -> toggle());
+
+                  header("Команди, які я почув");
+                  hint("Звичайна мова не зберігається. Тут лише розпізнані команди.");
+                  logView = text("", 16, false);
+                  button("Очистити список", v -> prefs.edit().putString("log", "").apply());
+
+                  header("Дозволи для роботи у фоні");
+                  permState = text("", 15, false);
+                  button("1. Дозволити відкривати програми з фону", v -> {
+                      try {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                      } catch (Exception e) { openAppSettings(); }
+                  });
+                  button("2. Батарея без обмежень", v -> {
+                      try {
+                          startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+                      } catch (Exception e) {
+                          try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); } catch (Exception e2) { openAppSettings(); }
+                      }
+                  });
+                  button("3. Налаштування програми", v -> openAppSettings());
+                  hint("Xiaomi / Redmi: у пункті 3 відкрий «Інші дозволи» і увімкни «Спливаючі вікна у фоновому режимі» та «Показувати на заблокованому екрані». Там же «Контроль активності» → «Без обмежень». Ще можна закріпити програму в «останніх» (потягни картку вниз → замок).");
+
+                  header("Мова команд");
+                  RadioGroup rg = new RadioGroup(this);
+                  RadioButton uk = new RadioButton(this), en = new RadioButton(this);
+                  uk.setText("Українська"); uk.setTextSize(17); uk.setId(View.generateViewId());
+                  en.setText("English"); en.setTextSize(17); en.setId(View.generateViewId());
+                  rg.addView(uk); rg.addView(en);
+                  root.addView(rg);
+                  if ("en-US".equals(prefs.getString("lang", "uk-UA"))) en.setChecked(true); else uk.setChecked(true);
+                  rg.setOnCheckedChangeListener((g, id) -> prefs.edit().putString("lang", id == en.getId() ? "en-US" : "uk-UA").apply());
+
+                  CheckBox mute = new CheckBox(this);
+                  mute.setText("Прибирати звук «біп» при перезапуску слухання");
+                  mute.setTextSize(16);
+                  mute.setChecked(prefs.getBoolean("mute", true));
+                  mute.setOnCheckedChangeListener((b, c) -> prefs.edit().putBoolean("mute", c).apply());
+                  root.addView(mute);
+
+                  header("Мої відео (без ключа)");
+                  hint("У YouTube натисни «Поділитися» → «Копіювати посилання» і встав сюди.");
+                  myName = edit("Назва, напр. Острів 1 сезон");
+                  myLink = edit("Посилання на відео");
+                  button("Зберегти відео", v -> addMine());
+                  myList = new LinearLayout(this);
+                  myList.setOrientation(LinearLayout.VERTICAL);
+                  root.addView(myList);
+
+                  header("Ключ YouTube API (необов’язково)");
+                  key = edit("Встав ключ сюди");
+                  key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  key.setText(prefs.getString("ytkey", ""));
+                  key.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                      public void afterTextChanged(Editable s) { prefs.edit().putString("ytkey", s.toString().trim()).apply(); }
+                  });
+                  hint("З ключем програма сама вибирає найпопулярніше відео. Без ключа відкриває пошук YouTube за популярністю.");
+
+                  header("Які є команди");
+                  hint("• «Відкрий YouTube» / «Open Telegram»\n"
+                     + "• «Включи універ 15 / 13 / 10 років потому»\n"
+                     + "• «Включи Острів 4 сезон»: найпопулярніше відео з приблизною назвою\n"
+                     + "• «Увімкни …»: тільки відео з точно такою назвою\n"
+                     + "• «Подзвони 0501234567»\n"
+                     + "• «Знайди рецепт борщу» / «Search weather»\n"
+                     + "• «Маршрут до Львів вокзал»\n"
+                     + "• Програми: YouTube, WhatsApp, Telegram, Viber, Instagram, Facebook, Gmail, Карти, Chrome, Spotify, TikTok, Камера, Налаштування");
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  prefs.registerOnSharedPreferenceChangeListener(pl);
+                  refresh();
+                  drawMine();
+              }
+
+              @Override protected void onPause() {
+                  prefs.unregisterOnSharedPreferenceChangeListener(pl);
+                  super.onPause();
+              }
+
+              void openAppSettings() {
+                  try {
+                      startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+                  } catch (Exception ignored) { }
+              }
+
+              void refresh() {
+                  boolean on = ListenService.running;
+                  status.setText(on ? "🔴 Слухаю команди. Можна виходити з програми, але не закривай її з «останніх»."
+                                    : "⚪ Не слухаю. Натисни кнопку нижче.");
+                  toggle.setText(on ? "■ Зупинити" : "▶ Почати слухати");
+                  String log = prefs.getString("log", "");
+                  logView.setText(log.isEmpty() ? "Поки що жодної команди" : log);
+
+                  boolean overlay = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this);
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  boolean battery = pm.isIgnoringBatteryOptimizations(getPackageName());
+                  boolean notif = Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+                  permState.setText((overlay ? "✅" : "❌") + " Відкривати програми з фону\n"
+                          + (battery ? "✅" : "❌") + " Батарея без обмежень\n"
+                          + (notif ? "✅" : "❌") + " Сповіщення");
+              }
+
+              void toggle() {
+                  if (ListenService.running) {
+                      stopService(new Intent(this, ListenService.class));
+                      toggle.postDelayed(this::refresh, 300);
+                      return;
+                  }
+                  List<String> need = new ArrayList<>();
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.RECORD_AUDIO);
+                  if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.POST_NOTIFICATIONS);
+                  if (!need.isEmpty()) requestPermissions(need.toArray(new String[0]), 1);
+                  else startListen();
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+                  super.onRequestPermissionsResult(code, perms, res);
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startListen();
+                  else Toast.makeText(this, "Без доступу до мікрофона програма не працюватиме", Toast.LENGTH_LONG).show();
+              }
+
+              void startListen() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      Toast.makeText(this, "Немає служби розпізнавання мови. Встанови або онови програму Google.", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  Intent i = new Intent(this, ListenService.class);
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+                  toggle.postDelayed(this::refresh, 500);
+              }
+
+              // ---- Мої відео ----
+              void addMine() {
+                  String name = myName.getText().toString().trim(), link = myLink.getText().toString().trim();
+                  Matcher mi = Pattern.compile("(?:youtu\\.be/|[?&]v=|/shorts/|/live/)([\\w-]{11})").matcher(link);
+                  Matcher ml = Pattern.compile("[?&]list=([\\w-]+)").matcher(link);
+                  String id = mi.find() ? mi.group(1) : null, list = ml.find() ? ml.group(1) : null;
+                  if (name.isEmpty() || (id == null && list == null)) {
+                      Toast.makeText(this, "Впиши назву та повне посилання на YouTube", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  try {
+                      JSONArray old = new JSONArray(prefs.getString("my", "[]")), out = new JSONArray();
+                      for (int i = 0; i < old.length(); i++) {
+                          JSONObject o = old.getJSONObject(i);
+                          if (!o.getString("name").equalsIgnoreCase(name)) out.put(o);
+                      }
+                      JSONObject n = new JSONObject().put("name", name);
+                      if (id != null) n.put("id", id); else n.put("list", list);
+                      out.put(n);
+                      prefs.edit().putString("my", out.toString()).apply();
+                  } catch (Exception ignored) { }
+                  myName.setText("");
+                  myLink.setText("");
+                  Toast.makeText(this, "Збережено. Скажи: «Включи " + name + "»", Toast.LENGTH_LONG).show();
+                  drawMine();
+              }
+
+              void drawMine() {
+                  myList.removeAllViews();
+                  try {
+                      JSONArray arr = new JSONArray(prefs.getString("my", "[]"));
+                      for (int i = 0; i < arr.length(); i++) {
+                          final int idx = i;
+                          Button b = new Button(this);
+                          b.setAllCaps(false);
+                          b.setText("Видалити: " + arr.getJSONObject(i).getString("name"));
+                          b.setOnClickListener(v -> {
+                              try {
+                                  JSONArray a = new JSONArray(prefs.getString("my", "[]"));
+                                  a.remove(idx);
+                                  prefs.edit().putString("my", a.toString()).apply();
+                              } catch (Exception ignored) { }
+                              drawMine();
+                          });
+                          myList.addView(b);
+                      }
+                  } catch (Exception ignored) { }
+              }
+          }
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/ua/golos/app/Opener.java')"
+          cat > 'app/src/main/java/ua/golos/app/Opener.java' <<'GOLOS_EOF'
+          package ua.golos.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Date;
+          import java.util.List;
+          import java.util.Locale;
+
+          /** Виконує команди: відкриває програми, відео, шукає на YouTube. */
+          public class Opener {
+              static final String PREFS = "golos";
+              static final String YT = "com.google.android.youtube";
+              static final String CH_CMD = "cmd";
+
+              final Context ctx;
+              final SharedPreferences prefs;
+              final Handler main = new Handler(Looper.getMainLooper());
+
+              Opener(Context c) {
+                  ctx = c.getApplicationContext();
+                  prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              static List<Commands.MyVideo> loadMine(SharedPreferences p) {
+                  List<Commands.MyVideo> out = new ArrayList<>();
+                  try {
+                      JSONArray arr = new JSONArray(p.getString("my", "[]"));
+                      for (int i = 0; i < arr.length(); i++) {
+                          JSONObject o = arr.getJSONObject(i);
+                          out.add(new Commands.MyVideo(o.getString("name"),
+                                  o.has("id") ? o.getString("id") : null,
+                                  o.has("list") ? o.getString("list") : null));
+                      }
+                  } catch (Exception ignored) { }
+                  return out;
+              }
+
+              static void log(SharedPreferences p, String s) {
+                  String time = new SimpleDateFormat("HH:mm", Locale.ROOT).format(new Date());
+                  String old = p.getString("log", "");
+                  String all = time + "  " + s + (old.isEmpty() ? "" : "\n" + old);
+                  String[] lines = all.split("\n");
+                  if (lines.length > 30) {
+                      StringBuilder sb = new StringBuilder();
+                      for (int i = 0; i < 30; i++) { if (i > 0) sb.append('\n'); sb.append(lines[i]); }
+                      all = sb.toString();
+                  }
+                  p.edit().putString("log", all).putString("last", s).apply();
+              }
+
+              void log(String s) { log(prefs, s); }
+
+              static Intent view(String url) { return new Intent(Intent.ACTION_VIEW, Uri.parse(url)); }
+
+              void run(Commands.Action a) {
+                  switch (a.kind) {
+                      case "app": {
+                          Intent i = ctx.getPackageManager().getLaunchIntentForPackage(a.value);
+                          if (i != null) launch(i, a.label, null);
+                          else if (a.extra != null) launch(view(a.extra), a.label + " (у браузері)", null);
+                          else log("⚠ Не встановлено: " + a.label);
+                          break;
+                      }
+                      case "camera": launch(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), a.label, null); break;
+                      case "settings": launch(new Intent(Settings.ACTION_SETTINGS), a.label, null); break;
+                      case "dial": launch(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + a.value)), a.label, null); break;
+                      case "web": launch(view(a.value), a.label, null); break;
+                      case "nav": {
+                          Intent n = view("google.navigation:q=" + Commands.enc(a.value));
+                          n.setPackage("com.google.android.apps.maps");
+                          launch(n, a.label, view("https://www.google.com/maps/dir/?api=1&destination=" + Commands.enc(a.value)));
+                          break;
+                      }
+                      case "video": yt("https://www.youtube.com/watch?v=" + a.value, a.label); break;
+                      case "list": yt("https://www.youtube.com/playlist?list=" + a.value, a.label); break;
+                      case "find": log("🔎 " + a.label); new Thread(() -> find(a)).start(); break;
+                      case "error": log("⚠ " + a.label); break;
+                  }
+              }
+
+              void yt(String url, String label) {
+                  Intent i = view(url);
+                  i.setPackage(YT);
+                  launch(i, label, view(url));
+              }
+
+              void launch(Intent i, String label, Intent fallback) {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  boolean ok = false;
+                  try {
+                      ctx.startActivity(i);
+                      ok = true;
+                  } catch (Exception e) {
+                      if (fallback != null) {
+                          fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          try { ctx.startActivity(fallback); ok = true; i = fallback; } catch (Exception ignored) { }
+                      }
+                  }
+                  log((ok ? "▶ " : "⚠ Не вдалося відкрити: ") + label);
+                  if (ok) notifyTap(i, label);
+              }
+
+              /** Запасний варіант: якщо Android не дав відкрити з фону, у шторці буде кнопка. */
+              void notifyTap(Intent i, String label) {
+                  try {
+                      NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                      Notification.Builder b;
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          nm.createNotificationChannel(new NotificationChannel(CH_CMD, "Команди", NotificationManager.IMPORTANCE_HIGH));
+                          b = new Notification.Builder(ctx, CH_CMD);
+                          b.setTimeoutAfter(60000);
+                      } else {
+                          b = new Notification.Builder(ctx);
+                          b.setPriority(Notification.PRIORITY_HIGH);
+                      }
+                      PendingIntent pi = PendingIntent.getActivity(ctx, (int) (System.currentTimeMillis() & 0xffff), i,
+                              PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                      b.setSmallIcon(R.drawable.ic_mic)
+                       .setContentTitle(label)
+                       .setContentText("Якщо не відкрилось, торкнись тут")
+                       .setContentIntent(pi)
+                       .setAutoCancel(true);
+                      nm.notify(2, b.build());
+                  } catch (Exception ignored) { }
+              }
+
+              // ---- Пошук відео на YouTube ----
+              void find(Commands.Action a) {
+                  try { findInner(a); } catch (Exception e) { main.post(() -> log("⚠ Помилка пошуку: " + e)); }
+              }
+
+              void findInner(Commands.Action a) {
+                  Commands.Query q = a.query;
+                  String text = a.exact ? a.phrase : Commands.searchText(q);
+                  String fallbackUrl = "https://www.youtube.com/results?search_query=" + Commands.enc(text) + "&sp=CAMSAhAB";
+                  String cacheKey = "cache:" + (a.exact ? "x:" + Commands.norm(a.phrase) : Commands.cacheKey(q));
+                  String cached = prefs.getString(cacheKey, null);
+                  String[] c = cached == null ? null : cached.split("\\|", 3);
+                  long cachedAt = 0;
+                  try { if (c != null && c.length == 3) cachedAt = Long.parseLong(c[1]); } catch (Exception ignored) { }
+                  if (cachedAt > 0 && System.currentTimeMillis() - cachedAt < 30L * 86400000L) {
+                      main.post(() -> yt("https://www.youtube.com/watch?v=" + c[0], c[2]));
+                      return;
+                  }
+                  String key = prefs.getString("ytkey", "").trim();
+                  if (key.isEmpty()) {
+                      main.post(() -> { log("⚠ Немає ключа YouTube API, відкриваю пошук"); yt(fallbackUrl, "Пошук: " + text); });
+                      return;
+                  }
+                  try {
+                      JSONObject s = get("search?part=id&type=video&maxResults=50&q=" + Commands.enc(text) + "&key=" + Commands.enc(key));
+                      JSONArray items = s.getJSONArray("items");
+                      StringBuilder ids = new StringBuilder();
+                      for (int i = 0; i < items.length(); i++) {
+                          JSONObject id = items.getJSONObject(i).optJSONObject("id");
+                          String vid = id == null ? "" : id.optString("videoId", "");
+                          if (!vid.isEmpty()) { if (ids.length() > 0) ids.append(','); ids.append(vid); }
+                      }
+                      String bestId = null, bestTitle = null;
+                      long bestViews = -1;
+                      if (ids.length() > 0) {
+                          JSONObject v = get("videos?part=snippet,statistics,contentDetails&id=" + ids + "&key=" + Commands.enc(key));
+                          JSONArray vi = v.getJSONArray("items");
+                          String longId = null, longTitle = null, midId = null, midTitle = null;
+                          long longViews = -1, midViews = -1;
+                          String wanted = Commands.norm(a.phrase);
+                          for (int i = 0; i < vi.length(); i++) {
+                              JSONObject o = vi.getJSONObject(i);
+                              String title = o.getJSONObject("snippet").optString("title", "");
+                              long views = 0;
+                              try { views = Long.parseLong(o.getJSONObject("statistics").optString("viewCount", "0")); } catch (Exception ignored) { }
+                              if (a.exact) {
+                                  if (Commands.norm(title).equals(wanted) && views > bestViews) { bestViews = views; bestId = o.getString("id"); bestTitle = title; }
+                              } else if (Commands.titleFits(title, q)) {
+                                  int sec = Commands.isoSeconds(o.getJSONObject("contentDetails").optString("duration", ""));
+                                  if (sec >= 2400 && views > longViews) { longViews = views; longId = o.getString("id"); longTitle = title; }
+                                  if (sec >= 900 && views > midViews) { midViews = views; midId = o.getString("id"); midTitle = title; }
+                              }
+                          }
+                          if (!a.exact) {
+                              if (longId != null) { bestId = longId; bestTitle = longTitle; bestViews = longViews; }
+                              else if (midId != null) { bestId = midId; bestTitle = midTitle; bestViews = midViews; }
+                          }
+                      }
+                      if (bestId == null) {
+                          main.post(() -> { log("⚠ Не знайшов таке відео, відкриваю пошук"); yt(fallbackUrl, "Пошук: " + text); });
+                          return;
+                      }
+                      String label = bestTitle + " (переглядів: " + String.format(Locale.ROOT, "%,d", bestViews).replace(',', ' ') + ")";
+                      prefs.edit().putString(cacheKey, bestId + "|" + System.currentTimeMillis() + "|" + label.replace("|", "/")).apply();
+                      String fid = bestId;
+                      main.post(() -> yt("https://www.youtube.com/watch?v=" + fid, label));
+                  } catch (Exception e) {
+                      String msg = e.getMessage();
+                      main.post(() -> {
+                          if (c != null && c.length == 3) { yt("https://www.youtube.com/watch?v=" + c[0], c[2]); return; }
+                          log("⚠ Пошук через API не вдався (" + msg + "), відкриваю пошук");
+                          yt(fallbackUrl, "Пошук: " + text);
+                      });
+                  }
+              }
+
+              static JSONObject get(String path) throws Exception {
+                  HttpURLConnection con = (HttpURLConnection) new URL("https://www.googleapis.com/youtube/v3/" + path).openConnection();
+                  con.setConnectTimeout(10000);
+                  con.setReadTimeout(10000);
+                  int code = con.getResponseCode();
+                  if (code != 200) throw new Exception("код " + code);
+                  try (InputStream in = con.getInputStream()) {
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                      return new JSONObject(bo.toString("UTF-8"));
+                  } finally {
+                      con.disconnect();
+                  }
+              }
+          }
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_launcher.xml')"
+          cat > 'app/src/main/res/drawable/ic_launcher.xml' <<'GOLOS_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#FF1F7A5C" android:pathData="M24,0a24,24 0,1 0,0.01 0z"/>
+              <group android:translateX="12" android:translateY="12">
+                  <path android:fillColor="#FFFFFFFF"
+                      android:pathData="M12,14c1.66,0 3,-1.34 3,-3V5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v6c0,1.66 1.34,3 3,3zM17.3,11c0,3 -2.54,5.1 -5.3,5.1S6.7,14 6.7,11H5c0,3.41 2.72,6.23 6,6.72V21h2v-3.28c3.28,-0.48 6,-3.3 6,-6.72h-1.7z"/>
+              </group>
+          </vector>
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_mic.xml')"
+          cat > 'app/src/main/res/drawable/ic_mic.xml' <<'GOLOS_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF"
+                  android:pathData="M12,14c1.66,0 3,-1.34 3,-3V5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v6c0,1.66 1.34,3 3,3zM17.3,11c0,3 -2.54,5.1 -5.3,5.1S6.7,14 6.7,11H5c0,3.41 2.72,6.23 6,6.72V21h2v-3.28c3.28,-0.48 6,-3.3 6,-6.72h-1.7z"/>
+          </vector>
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/res/values-v29/styles.xml')"
+          cat > 'app/src/main/res/values-v29/styles.xml' <<'GOLOS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.DeviceDefault.DayNight" />
+          </resources>
+          GOLOS_EOF
+          mkdir -p "$(dirname 'app/src/main/res/values/styles.xml')"
+          cat > 'app/src/main/res/values/styles.xml' <<'GOLOS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.DeviceDefault" />
+          </resources>
+          GOLOS_EOF
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'GOLOS_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          GOLOS_EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'GOLOS_EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          GOLOS_EOF
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'GOLOS_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Golos"
+          include ':app'
+          GOLOS_EOF
+
+      - name: Build APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp proj/app/build/outputs/apk/debug/app-debug.apk golos13.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Golos 13 (build ${{ github.run_number }})
+          body: Download golos13.apk below and install it on your phone.
+          files: golos13.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: golos13-apk
+          path: golos13.apk
